@@ -1,209 +1,121 @@
 import SwiftUI
 import AppKit
 
+/// App preferences. Serving options (context, KV cache, MTP, loop, port, …) live in Sushi's web settings.
 struct SettingsView: View {
     @ObservedObject var config: AppConfig
     @ObservedObject var serverManager: ServerManager
-    @ObservedObject var logTailer: LogTailer
-    @State private var commandDraft: String = ""
+    var onShowLog: () -> Void = {}
     @State private var sushiMissing = false
-    @State private var binaryCheckWorkItem: DispatchWorkItem?
-    @State private var followLog = true
-
-    init(config: AppConfig, serverManager: ServerManager) {
-        self.config = config
-        self.serverManager = serverManager
-        self.logTailer = serverManager.logTailer
-    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Serve Command")
-                    .font(.headline)
-                Spacer()
-                Link(
-                    "Sushi documentation on GitHub",
-                    destination: URL(string: "https://github.com/beamivalice/sushi")!
-                )
-                .font(.callout)
-            }
-
-            CommandEditor(text: $commandDraft)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor))
-                .cornerRadius(6)
-                .frame(minHeight: 140)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
-                )
-
-            Toggle("Autostart server", isOn: $config.autoStartServer)
-                .toggleStyle(.checkbox)
-
-            Toggle("Check for updates automatically", isOn: $config.checkForUpdates)
-                .toggleStyle(.checkbox)
-
-            HStack {
-                Text("Terminal for agents")
-                Spacer()
-                Picker("", selection: $config.preferredTerminal) {
-                    ForEach(PreferredTerminal.allCases) { terminal in
-                        Text(terminalLabel(terminal))
-                            .tag(terminal)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 180)
-            }
-
-            if sushiMissing {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("sushi was not found on this system.")
-                        .foregroundStyle(.orange)
-                    Text("Install with:")
-                        .foregroundStyle(.secondary)
-                    Text("brew install beamivalice/tap/sushi")
-                        .font(.system(.body, design: .monospaced))
+        Form {
+            Section {
+                serverRow
+                if sushiMissing { missingSushiNote }
+                if let error = serverManager.errorMessage {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
                         .textSelection(.enabled)
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12))
-                .cornerRadius(6)
+            } header: {
+                Text("Sushi Server")
+            } footer: {
+                Text("Model, context, KV cache, MTP and port settings are managed in Sushi’s web settings.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
-            HStack {
-                Button("Save") { save() }
-                    .keyboardShortcut(.defaultAction)
-                Button("Reset to Default") {
-                    commandDraft = AppConfig.defaultCommand
-                }
-                Spacer()
-                if serverManager.isRunning {
-                    Button("Restart") { saveAndRestart() }
-                        .disabled(sushiMissing || serverManager.isUpdatingSushi)
-                } else {
-                    Button("Start") { saveAndStart() }
-                        .disabled(sushiMissing || serverManager.isUpdatingSushi)
-                }
+            Section("Startup") {
+                Toggle("Start server when SushiTray launches", isOn: $config.autoStartServer)
+                Toggle("Apply wired memory limits before starting", isOn: $config.applyWiredMemoryLimits)
+                    .help("Uses the Sushi Dashboard default based on this Mac’s RAM. Requires administrator authorization.")
             }
 
-            Divider()
-
-            HStack {
-                Text("Log Tail")
-                    .font(.headline)
-                Spacer()
-                Button("Clear") {
-                    logTailer.clearDisplayedLines()
-                }
-                .disabled(logTailer.lines.isEmpty)
-                Button("Copy") {
-                    copyLogTail()
-                }
-                .disabled(logTailer.lines.isEmpty)
-                Toggle("Follow", isOn: $followLog)
-                    .toggleStyle(.button)
-                    .help("Scroll to the latest log lines as they arrive")
-            }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    Text(
-                        logTailer.lines.isEmpty
-                            ? "(log empty — \(config.logFilePath))"
-                            : logTailer.lines.joined(separator: "\n")
-                    )
-                    .font(.system(size: 11, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .id("log-bottom")
-                }
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor))
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
-                )
-                .onAppear {
-                    if followLog {
-                        proxy.scrollTo("log-bottom", anchor: .bottom)
-                    }
-                }
-                .onChange(of: logTailer.lines.count) { _ in
-                    guard followLog else { return }
-                    proxy.scrollTo("log-bottom", anchor: .bottom)
-                }
-                .onChange(of: followLog) { enabled in
-                    if enabled {
-                        proxy.scrollTo("log-bottom", anchor: .bottom)
+            Section("Agents") {
+                Picker("Terminal", selection: $config.preferredTerminal) {
+                    ForEach(PreferredTerminal.allCases) { terminal in
+                        Text(terminalLabel(terminal)).tag(terminal)
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Section("Updates") {
+                Toggle("Check for updates automatically", isOn: $config.checkForUpdates)
+            }
         }
-        .padding(16)
-        .frame(minWidth: 560, minHeight: 480)
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
-            commandDraft = CommandTokenizer.restoringASCIIHyphens(config.serveCommand)
-            refreshBinaryStatusImmediate()
-            serverManager.prepareLogTail(command: config.serveCommand)
-        }
-        .onChange(of: commandDraft) { _ in
-            scheduleBinaryStatusRefresh()
-        }
-        .onDisappear {
-            binaryCheckWorkItem?.cancel()
+            sushiMissing = !SushiBinary.isAvailable(command: config.serveCommand)
         }
     }
 
-    private func copyLogTail() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(logTailer.lines.joined(separator: "\n"), forType: .string)
+    private var serverRow: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(statusTitle).fontWeight(.medium)
+                Text(serverAddress)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Spacer()
+            Button("Server Log", action: onShowLog)
+            Button {
+                if let url = serverManager.pageURL(path: "/settings") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                Label("Server Settings", systemImage: "arrow.up.right.square")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!serverManager.isReady)
+            .help(serverManager.isReady
+                ? "Open Sushi’s web settings in your browser"
+                : "Start the server to open its web settings")
+        }
+        .padding(.vertical, 2)
     }
 
-    private func save() {
-        commandDraft = CommandTokenizer.restoringASCIIHyphens(commandDraft)
-        config.serveCommand = commandDraft
-        refreshBinaryStatusImmediate()
-        serverManager.prepareLogTail(command: config.serveCommand)
-    }
-
-    private func saveAndStart() {
-        save()
-        serverManager.start(command: config.serveCommand)
-    }
-
-    private func saveAndRestart() {
-        save()
-        serverManager.restart(command: config.serveCommand)
-    }
-
-    private func scheduleBinaryStatusRefresh() {
-        binaryCheckWorkItem?.cancel()
-        let draft = commandDraft
-        let work = DispatchWorkItem {
-            let missing = !SushiBinary.isAvailable(command: draft)
-            DispatchQueue.main.async {
-                self.sushiMissing = missing
+    private var missingSushiNote: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("sushi was not found on this system.", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            HStack(spacing: 4) {
+                Text("Install with")
+                    .foregroundStyle(.secondary)
+                Text("brew install beamivalice/tap/sushi")
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
             }
         }
-        binaryCheckWorkItem = work
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3, execute: work)
+        .font(.callout)
     }
 
-    private func refreshBinaryStatusImmediate() {
-        binaryCheckWorkItem?.cancel()
-        sushiMissing = !SushiBinary.isAvailable(command: commandDraft)
+    private var statusTitle: String {
+        if serverManager.isStarting { return "Starting…" }
+        if serverManager.isReady { return "Running" }
+        return serverManager.isRunning ? "Connecting…" : "Stopped"
+    }
+
+    private var statusColor: Color {
+        if serverManager.errorMessage != nil { return .red }
+        if serverManager.isReady { return .green }
+        return serverManager.isRunning || serverManager.isStarting ? .orange : .secondary
+    }
+
+    private var serverAddress: String {
+        (serverManager.connection ?? config.connection).url(path: "")?.absoluteString ?? "—"
     }
 
     private func terminalLabel(_ terminal: PreferredTerminal) -> String {
-        if terminal.isInstalled {
-            return terminal.displayName
-        }
-        return "\(terminal.displayName) (not installed)"
+        terminal.isInstalled ? terminal.displayName : "\(terminal.displayName) (not installed)"
     }
 }

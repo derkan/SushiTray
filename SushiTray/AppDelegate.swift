@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusBarHosting: NSHostingView<StatusBarView>!
     private var statusCardHosting: NSHostingView<ServerStatusCard>?
     private var settingsWindow: NSWindow?
+    private var logWindow: NSWindow?
 
     private let serverManager = ServerManager.shared
     private let config = AppConfig.shared
@@ -13,18 +14,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var modelsMenu = NSMenu(title: "Models")
     private var agentsMenu = NSMenu(title: "Agents")
 
-    private var startStopMenuItem: NSMenuItem!
     private var openChatMenuItem: NSMenuItem!
     private var serverPageItems: [NSMenuItem] = []
     private var modelsMenuItem: NSMenuItem!
     private var agentsMenuItem: NSMenuItem!
     private var displayedModels: [SushiModel] = []
+    private var modelBadges: [String: [String]] = [:]
     private var modelsSource: ModelsClient.Source = .disk
     private var modelsError: String?
     private var selectedModelID: String?
-    private var isRefreshingModels = false
+    private var modelsRefreshTask: Task<Void, Never>?
+    private var liveModelsSessionID: UUID?
+    private var modelActionTask: Task<Void, Never>?
+    private var modelAction: (id: String, kind: ModelsClient.Action)?
+    private var modelActionError: String?
+    private var modelActionSessionID: UUID?
     private var nextModelsRefresh = Date.distantPast
     private var isStatusMenuOpen = false
+    private var visibleModelRows = 1
     private var isPresentingUpdateReport = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -43,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshModelsAsync()
         updateMainMenuLabels()
         if config.autoStartServer {
-            serverManager.start(command: config.serveCommand)
+            serverManager.start(command: config.serveCommand, applyWiredMemoryLimits: config.applyWiredMemoryLimits)
             updateMainMenuLabels()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 self?.refreshModelsAsync()
@@ -116,14 +123,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         statusCardHosting = card
 
-        startStopMenuItem = NSMenuItem(
-            title: "Start Server",
-            action: #selector(toggleServer),
-            keyEquivalent: ""
-        )
-        startStopMenuItem.target = self
-        menu.addItem(startStopMenuItem)
-
         openChatMenuItem = NSMenuItem(
             title: "Chat",
             action: #selector(openChat),
@@ -153,6 +152,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(agentsMenuItem)
 
         menu.addItem(.separator())
+
+        let logItem = NSMenuItem(
+            title: "Server Log",
+            action: #selector(showLog),
+            keyEquivalent: "l"
+        )
+        logItem.target = self
+        menu.addItem(logItem)
 
         let settingsItem = NSMenuItem(
             title: "Settings…",
@@ -203,6 +210,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - NSMenuDelegate
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusItem.menu, !isStatusMenuOpen else { return }
+        visibleModelRows = ServerStatusCard.visibleModelRows(for: displayedModels.count)
+        statusCardHosting?.setFrameSize(NSSize(
+            width: ServerStatusCard.width,
+            height: ServerStatusCard.height(visibleModelRows: visibleModelRows)
+        ))
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         if menu === statusItem.menu {
             isStatusMenuOpen = true
@@ -228,18 +244,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Actions
 
-    @objc private func toggleServer() {
-        if serverManager.isRunning {
-            serverManager.stop { [weak self] in
-                self?.updateMainMenuLabels()
-            }
-        } else {
-            serverManager.start(command: config.serveCommand)
-            updateMainMenuLabels()
-            // Refresh models shortly after start
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                self?.refreshModelsAsync()
-            }
+    private func startServer() {
+        guard !serverManager.isRunning, !serverManager.isStarting, !serverManager.isUpdatingSushi else { return }
+        serverManager.start(command: config.serveCommand, applyWiredMemoryLimits: config.applyWiredMemoryLimits)
+        updateMainMenuLabels()
+        // Refresh models shortly after start
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.refreshModelsAsync()
+        }
+    }
+
+    private func stopServer() {
+        guard serverManager.isRunning, !serverManager.isUpdatingSushi else { return }
+        serverManager.stop { [weak self] in
+            self?.updateMainMenuLabels()
         }
     }
 
@@ -310,19 +328,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let view = SettingsView(config: config, serverManager: serverManager)
+        let view = SettingsView(
+            config: config,
+            serverManager: serverManager,
+            onShowLog: { [weak self] in self?.showLog() }
+        )
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: hosting)
         window.title = "SushiTray Settings"
-        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        window.setContentSize(NSSize(width: 620, height: 520))
+        window.styleMask = [.titled, .closable, .miniaturizable]
         window.center()
         window.isReleasedWhenClosed = false
         settingsWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        // Open without automatically highlighting the first focusable control (the GitHub link).
         window.makeFirstResponder(nil)
+    }
+
+    @objc private func showLog() {
+        if let window = logWindow {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        serverManager.prepareLogTail(command: config.serveCommand)
+        let view = LogView(logTailer: serverManager.logTailer, config: config)
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Sushi Server Log"
+        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        window.setContentSize(NSSize(width: 760, height: 480))
+        window.setFrameAutosaveName("SushiTrayLogWindow")
+        window.center()
+        window.isReleasedWhenClosed = false
+        logWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func checkForUpdatesMenu() {
@@ -394,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = "Updates available"
         alert.informativeText = report.summary + "\n\nUpdate now via Homebrew when possible?"
-        if report.sushiNeedsUpdate, serverManager.isRunning {
+        if report.sushiNeedsUpdate, serverManager.isRunning || serverManager.isStarting {
             alert.informativeText += "\n\nThe server will stop and restart after the update attempt."
         }
         alert.alertStyle = .informational
@@ -408,7 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor
     private func runUpdateFlow(report: UpdateChecker.Report) async {
-        let restartServer = report.sushiNeedsUpdate && serverManager.isRunning
+        let restartServer = report.sushiNeedsUpdate && (serverManager.isRunning || serverManager.isStarting)
         serverManager.isUpdatingSushi = report.sushiNeedsUpdate
         updateMainMenuLabels()
         let progress = makeUpdateProgressAlert()
@@ -437,7 +479,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         var bodyLines = result.summaryLines
         if restartServer {
-            serverManager.start(command: config.serveCommand)
+            progressWindow.orderOut(nil)
+            await withCheckedContinuation { continuation in
+                serverManager.start(
+                    command: config.serveCommand,
+                    applyWiredMemoryLimits: config.applyWiredMemoryLimits
+                ) {
+                    continuation.resume()
+                }
+            }
             if serverManager.isRunning {
                 bodyLines.append("Server restarted.")
             } else if let error = serverManager.errorMessage {
@@ -513,37 +563,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Menu builders
 
     private func updateMainMenuLabels() {
+        if let modelActionSessionID, modelActionSessionID != serverManager.sessionIdentifier {
+            modelActionTask?.cancel()
+            modelActionTask = nil
+            modelAction = nil
+            modelActionError = nil
+            self.modelActionSessionID = nil
+        }
         updateStatusCard()
         for item in serverPageItems {
             item.isEnabled = serverManager.isReady
             (item.view as? NSButton)?.isEnabled = item.isEnabled
         }
-        startStopMenuItem.title = serverManager.isRunning ? "Stop Server" : "Start Server"
-        startStopMenuItem.isEnabled = !serverManager.isUpdatingSushi
-        startStopMenuItem.toolTip = serverManager.errorMessage ?? serverManager.metricsError
         openChatMenuItem.isHidden = !serverManager.isReady
         openChatMenuItem.isEnabled = serverManager.isReady
         (openChatMenuItem.view as? NSButton)?.isEnabled = openChatMenuItem.isEnabled
         openChatMenuItem.toolTip = serverManager.chatURL?.absoluteString
     }
 
+    private var hasLiveModels: Bool {
+        serverManager.isRunning && liveModelsSessionID == serverManager.sessionIdentifier
+    }
+
+    private var canChangeModels: Bool {
+        hasLiveModels && !serverManager.isUpdatingSushi && modelAction == nil
+    }
+
+    private func changeModel(_ id: String, action: ModelsClient.Action) {
+        guard canChangeModels, let connection = serverManager.connection,
+              let model = displayedModels.first(where: { $0.id == id }),
+              ModelsClient.state(of: model).action == action else { return }
+        let sessionID = serverManager.sessionIdentifier
+        modelActionSessionID = sessionID
+        modelAction = (id, action)
+        modelActionError = nil
+        nextModelsRefresh = .distantPast
+        updateStatusCard()
+
+        modelActionTask = Task { @MainActor [weak self] in
+            var failure: String?
+            do {
+                try await ModelsClient.perform(action, modelID: id, connection: connection)
+            } catch {
+                failure = "\(action.rawValue.capitalized) failed. \(error.localizedDescription)"
+            }
+            guard let self, !Task.isCancelled, self.serverManager.sessionIdentifier == sessionID else { return }
+            await self.refreshModelsAsync(force: true).value
+            guard !Task.isCancelled, self.serverManager.sessionIdentifier == sessionID else { return }
+            self.modelActionTask = nil
+            self.modelAction = nil
+            self.modelActionError = failure
+            self.updateStatusCard()
+        }
+    }
+
     private func updateStatusCard() {
         guard isStatusMenuOpen else { return }
-        let liveModels = modelsSource == .api ? displayedModels : []
-        let model = liveModels.first { $0.loaded == true || $0.state == "ready" }
-            ?? liveModels.first { $0.state == "loading" }
-        let selected = ServeCommandParser.modelPath(from: CommandTokenizer.tokenize(config.serveCommand))
-            .map { ($0 as NSString).lastPathComponent }
         var snapshot = ServerStatusCard.Snapshot()
         snapshot.running = serverManager.isRunning
+        snapshot.starting = serverManager.isStarting
+        snapshot.canControlServer = !serverManager.isUpdatingSushi
         snapshot.ready = serverManager.isReady
         snapshot.modelState = serverManager.errorMessage == nil ? serverManager.modelState : .error
         snapshot.prefilling = serverManager.isPrefilling
         snapshot.prefillProgress = serverManager.prefillProgress
         snapshot.decoding = serverManager.isDecoding
         snapshot.metricsError = serverManager.errorMessage ?? serverManager.metricsError
-        snapshot.model = model.map { $0.id + ($0.state == "loading" ? " · Loading" : "") }
-            ?? (serverManager.isReady ? "No model loaded" : selected ?? "Loading server…")
+        snapshot.models = displayedModels
+        if snapshot.models.isEmpty, snapshot.running, !snapshot.ready, !hasLiveModels,
+           let selected = ServeCommandParser.modelPath(from: CommandTokenizer.tokenize(config.serveCommand)) {
+            snapshot.models = [SushiModel(id: (selected as NSString).lastPathComponent)]
+        }
+        snapshot.hasLiveModels = hasLiveModels
+        snapshot.canChangeModels = canChangeModels
+        snapshot.modelAction = modelAction
+        snapshot.modelActionError = modelActionError
         snapshot.apiURL = (serverManager.connection ?? config.connection).url(path: "/v1")
         snapshot.memoryMB = serverManager.serverMemoryMB
         snapshot.decode = serverManager.genTokensPerSecond
@@ -551,7 +645,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         snapshot.gpuMHz = serverManager.gpuClockMHz
         snapshot.gpuPercent = serverManager.gpuUtilization.map { $0 * 100 }
         snapshot.history = serverManager.isRunning ? serverManager.decodeHistory : []
-        statusCardHosting?.rootView = ServerStatusCard(snapshot: snapshot)
+        snapshot.previousPrefill = serverManager.previousPrefillTokensPerSecond
+        snapshot.gpuClockMaxMHz = serverManager.gpuClockMaxMHz
+        snapshot.context = serverManager.contextUsage
+        snapshot.stats = serverManager.requestStats
+        snapshot.modelBadges = modelBadges
+        snapshot.lastModelToLoad = lastModelToLoad
+        statusCardHosting?.rootView = ServerStatusCard(
+            snapshot: snapshot,
+            visibleModelRows: visibleModelRows,
+            onModelAction: { [weak self] id, action in self?.changeModel(id, action: action) },
+            onStartServer: { [weak self] in self?.startServer() },
+            onStopServer: { [weak self] in self?.stopServer() },
+            onLoadLastModel: { [weak self] in self?.loadLastModel() }
+        )
+    }
+
+    /// The last used model, when the server is up with nothing loaded or loading.
+    private var lastModelToLoad: String? {
+        guard hasLiveModels, modelAction == nil, let id = config.lastLoadedModelID,
+              let model = displayedModels.first(where: { $0.id == id }),
+              ModelsClient.state(of: model).action == .load,
+              !displayedModels.contains(where: { [.ready, .loading].contains(ModelsClient.state(of: $0)) })
+        else { return nil }
+        return model.id
+    }
+
+    private func loadLastModel() {
+        guard let id = lastModelToLoad else { return }
+        changeModel(id, action: .load)
     }
 
     private func rebuildModelsMenu() {
@@ -660,10 +782,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Models refresh
 
-    private func refreshModelsAsync() {
-        guard !isRefreshingModels else { return }
-        isRefreshingModels = true
-        let modelPending = serverManager.isRunning && (serverManager.modelState == nil || serverManager.modelState == .loading)
+    @discardableResult
+    private func refreshModelsAsync(force: Bool = false) -> Task<Void, Never> {
+        if let modelsRefreshTask {
+            if !force { return modelsRefreshTask }
+            modelsRefreshTask.cancel()
+        }
+        let modelPending = serverManager.isRunning && (
+            modelAction != nil || serverManager.modelState == nil || serverManager.modelState == .loading
+        )
         nextModelsRefresh = Date().addingTimeInterval(modelPending ? 1 : 5)
         let running = serverManager.isRunning
         let sessionID = serverManager.sessionIdentifier
@@ -671,31 +798,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let command = config.serveCommand
         let cached = config.loadCachedModels()
 
-        Task {
+        let task = Task { @MainActor [weak self] in
             let result = await ModelsClient.resolve(
                 isRunning: running,
                 connection: connection,
                 command: command,
                 cached: cached
             )
-            await MainActor.run {
-                self.isRefreshingModels = false
-                guard self.serverManager.sessionIdentifier == sessionID,
-                      self.serverManager.isRunning == running,
-                      (self.serverManager.connection ?? self.config.connection) == connection else { return }
-                let changed = self.displayedModels != result.models
-                    || self.modelsSource != result.source || self.modelsError != result.errorMessage
-                self.displayedModels = result.models
-                self.modelsSource = result.source
-                self.modelsError = result.errorMessage
-                if result.source == .api {
-                    self.serverManager.updateModelState(models: result.models)
-                    if result.models != cached { self.config.saveCachedModels(result.models) }
+            guard let self, !Task.isCancelled else { return }
+            self.modelsRefreshTask = nil
+            guard self.serverManager.sessionIdentifier == sessionID,
+                  self.serverManager.isRunning == running,
+                  (self.serverManager.connection ?? self.config.connection) == connection else { return }
+            let changed = self.displayedModels != result.models
+                || self.modelsSource != result.source || self.modelsError != result.errorMessage
+            self.displayedModels = result.models
+            self.modelsSource = result.source
+            self.modelsError = result.errorMessage
+            self.liveModelsSessionID = result.source == .api ? sessionID : nil
+            self.modelBadges = Self.badges(for: result.models)
+            if result.source == .api {
+                if let ready = result.models.first(where: { ModelsClient.state(of: $0) == .ready }) {
+                    self.config.lastLoadedModelID = ready.id
                 }
-                if changed { self.rebuildModelsMenu() }
-                self.updateStatusCard()
+                self.serverManager.updateModelState(models: result.models)
+                if result.models != cached { self.config.saveCachedModels(result.models) }
+            }
+            if changed { self.rebuildModelsMenu() }
+            self.updateStatusCard()
+        }
+        modelsRefreshTask = task
+        return task
+    }
+
+    private static func badges(for models: [SushiModel]) -> [String: [String]] {
+        let settings = ModelSettings.load()
+        var badges: [String: [String]] = [:]
+        for model in models {
+            if let saved = ModelSettings.settings(forModelID: model.id, in: settings) {
+                badges[model.id] = ModelSettings.badges(saved)
             }
         }
+        return badges
     }
 
     private func updateSelectedModelFromCommand() {

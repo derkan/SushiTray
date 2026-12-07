@@ -20,18 +20,18 @@ macOS menu bar app that runs and controls a local `sushi serve` process.
 | UI | AppKit status item + NSMenu; SwiftUI Settings window |
 | Minimum OS | macOS 13 |
 | Build | SPM + Makefile → `SushiTray.app` |
-| Config | UserDefaults (`serveCommand`, `cachedModels`) |
+| Config | UserDefaults (`serveCommand`, `cachedModels`); serving options live in Sushi web settings (`/settings`, `~/.sushi/model-settings.json`) |
 | Server binary | `sushi` on PATH or absolute path in command |
 
 ---
 
 ## Menu
 
-1. Live status card — model, state, click-to-copy `/v1` API URL with inline confirmation, decode/prefill, GPU clock, 5-minute decode graph, GPU/RAM bars
-2. Start / Stop Server
-3. Models ▸ — API → cache → `--model`/`--model-dir` disk
-4. Dashboard / Chat browser links
-5. Settings… (`⌘,`)
+1. Live status card — models with web-settings badges (`MTP · KV8 · 256k · Loop T2` from `~/.sushi/model-settings.json`), click-to-copy `/v1` API URL, decode (trend vs 5-min average) / last prefill (trend vs previous) / GPU MHz, gradient 5-minute decode graph with peak, request strip (succeeded/failed+rejected, active/waiting, prefix-cache token hit %, average TTFT), GPU clock (`gpu_clock_mhz / gpu_clock_max_mhz`) / RAM / CONTEXT bars, then Start Server / Stop Server in one row. While running with nothing loaded, Start becomes Load Last Model (`lastLoadedModel` default)
+2. Models ▸ — API → cache → `--model`/`--model-dir` disk
+3. Dashboard / Chat browser links
+4. Server Log (`⌘L`) — separate live log window
+5. Settings… (`⌘,`) — app preferences only; a Server Settings button opens the web `/settings` page (no command editor, profiles, or docs link)
 6. About SushiTray
 7. Quit (`⌘Q`)
 
@@ -39,7 +39,8 @@ macOS menu bar app that runs and controls a local `sushi serve` process.
 
 ## Server lifecycle
 
-- Tokenize serve command; resolve binary; inject `--log-file` (default `~/.sushi/logs/sushi.log`) and `--parent-pid` if missing.
+- The serve command is internal (default `sushi serve`); legacy saved commands are reduced once to `--model`, `--model-dir`, `--host`, `--port`, `--api-key`, `--api-key-env`, `--log-file`. Without `--port`, use `server.port` from `~/.sushi/model-settings.json`, else 12345.
+- Tokenize serve command (shell-style `#` comments are dropped, like bash); resolve binary; inject `--log-file` (default `~/.sushi/logs/sushi.log`) and `--parent-pid` if missing.
 - Spawn via `Process` argv (not shell).
 - Stop: SIGTERM then SIGKILL after ~3s.
 - Requires Sushi 1.5.0+: poll authenticated `/metrics.json?since=…` for readiness, live decode deltas, cached-token-adjusted prefill, GPU clock and server memory.

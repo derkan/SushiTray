@@ -8,19 +8,29 @@ SushiTray runs and monitors a local
 </p>
 
 <p align="center">
-  <img src="assets/TrayPanel.png" alt="SushiTray menu bar indicators and dropdown showing live decode and prefill speeds, GPU and RAM usage, and server controls" width="266" />
-  <img src="assets/TraySettings.png" alt="SushiTray settings with the serve command and live server logs" width="266" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/StatusCard-dark.png" />
+    <img src="assets/StatusCard.png" alt="SushiTray status card with model settings badges, decode and prefill speeds with trends, a 5-minute decode graph, request and cache statistics, GPU clock, RAM and context bars, and Start/Stop Server buttons" width="320" />
+  </picture>
+</p>
+
+<p align="center">
+  <img src="assets/Settings.png" alt="SushiTray settings with server status, Server Log and Server Settings buttons, startup, agent terminal and update options" width="300" />
+  <img src="assets/ServerLog.png" alt="Server Log window following the live Sushi log with Follow, Copy, Clear and Show in Finder controls" width="470" />
 </p>
 
 ## Features
 
-- Start and stop `sushi serve` from the menu bar.
-- See model status, prefill and decode speeds, and GPU, memory, and context
-  usage.
+- Start and stop `sushi serve` from the status card, or load the last used
+  model on an empty server.
+- See model status with its saved web-settings badges, decode and prefill
+  speeds with trends, request, prefix-cache and time-to-first-token stats, and
+  GPU clock, memory, and context usage.
 - Open Chat or Dashboard, or copy the OpenAI-compatible API URL.
 - Browse local models and copy available model pack update commands.
 - Launch coding agents in your preferred terminal.
-- Edit the serve command, configure autostart, and view live logs.
+- Open Sushi's web settings for serving options, configure autostart, and
+  follow the server log in its own window (`⌘L`).
 - Automatically check for Sushi CLI and SushiTray updates at launch.
 
 ## Install

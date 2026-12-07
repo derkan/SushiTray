@@ -196,7 +196,7 @@ struct ModelStateLine: View {
         case .loading: return .orange
         case .ready: return .green
         case .error: return .red
-        case .unloaded: return .white.opacity(0.55)
+        case .unloaded, .evicting: return .white.opacity(0.55)
         }
     }
 

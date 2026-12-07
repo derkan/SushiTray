@@ -59,4 +59,50 @@ final class HTTPClientTests: XCTestCase {
         XCTAssertEqual(models.first?.packUpdate?.command, "sushi pull pack")
         XCTAssertNil(models.last?.packUpdate)
     }
+
+    func testModelActionsPostTheExactModelIDWithoutChangingTheDefault() async throws {
+        let client = session()
+        defer { client.invalidateAndCancel() }
+        let connection = ServeCommandParser.Connection(host: "127.0.0.1", port: 23456, apiKey: "test-key")
+        let modelID = "owner/model-2bpw"
+
+        for (action, path) in [(ModelsClient.Action.load, "/v1/load-model"), (.unload, "/v1/unload-model")] {
+            StubProtocol.handler = { request in
+                XCTAssertEqual(request.url?.path, path)
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-key")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "http://127.0.0.1:23456")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+                let stream = try XCTUnwrap(request.httpBodyStream)
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 512)
+                while true {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count == 0 { break }
+                    if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeContentData) }
+                    data.append(contentsOf: buffer.prefix(count))
+                }
+                let body = try JSONDecoder().decode([String: String].self, from: data)
+                XCTAssertEqual(body, ["model": modelID])
+                return (200, "{}")
+            }
+            try await ModelsClient.perform(action, modelID: modelID, connection: connection, session: client)
+        }
+    }
+
+    func testModelActionReportsTheServerRefusal() async {
+        StubProtocol.handler = { _ in (409, #"{"error":{"message":"The model still has active requests."}}"#) }
+        let client = session()
+        defer { client.invalidateAndCancel() }
+        do {
+            try await ModelsClient.perform(
+                .unload, modelID: "pack", connection: .init(host: "127.0.0.1", port: 12345), session: client
+            )
+            XCTFail("A refused unload must fail")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "The model still has active requests.")
+        }
+    }
 }

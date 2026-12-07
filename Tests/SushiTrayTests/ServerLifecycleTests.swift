@@ -3,6 +3,36 @@ import XCTest
 @testable import SushiTray
 
 final class ServerLifecycleTests: XCTestCase {
+    func testLegacyCommandKeepsOnlyFlagsSushiTrayManages() {
+        let legacy = """
+        sushi serve --model ~/.sushi/models/Qwen --mtp --kv-quant 8 \\
+          --ctx-size 131072 --port 18801 --api-key-env SUSHI_KEY # tuned
+        """
+        XCTAssertEqual(
+            ServeCommandParser.essentialCommand(from: legacy),
+            "sushi serve --model ~/.sushi/models/Qwen --port 18801 --api-key-env SUSHI_KEY"
+        )
+        XCTAssertEqual(ServeCommandParser.essentialCommand(from: "/opt/bin/sushi serve --temp 1"), "/opt/bin/sushi serve")
+    }
+
+    func testDefaultPortComesFromWebSettings() {
+        XCTAssertEqual(ServeCommandParser.settingsPort(json: Data(#"{"server":{"port":18801}}"#.utf8)), 18801)
+        XCTAssertEqual(ServeCommandParser.settingsPort(json: Data(#"{"server":{"port":"9000"}}"#.utf8)), 9000)
+        XCTAssertNil(ServeCommandParser.settingsPort(json: Data(#"{"server":{"hf_cache":true}}"#.utf8)))
+        XCTAssertNil(ServeCommandParser.settingsPort(json: Data(#"{"server":{"port":0}}"#.utf8)))
+    }
+
+    func testWiredMemoryLimitsMatchDashboardDefaults() {
+        let gib: UInt64 = 1 << 30
+        XCTAssertEqual(WiredMemoryLimits.assignments(physicalMemory: 48 * gib), [
+            "iogpu.wired_limit_mb=44000",
+            "vm.global_user_wire_limit=46137344000",
+            "vm.user_wire_limit=46137344000",
+        ])
+        XCTAssertEqual(WiredMemoryLimits.gpuLimitMB(physicalMemory: 64 * gib), 60_000)
+        XCTAssertEqual(WiredMemoryLimits.gpuLimitMB(physicalMemory: 4 * gib), 1)
+    }
+
     @MainActor
     func testStopWaitsForUnreadyServerThatIgnoresSIGTERM() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

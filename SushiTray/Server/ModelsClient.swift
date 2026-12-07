@@ -2,7 +2,19 @@ import Foundation
 
 enum ModelsClient {
     enum LoadState: String {
-        case loading, ready, error, unloaded
+        case loading, ready, evicting, error, unloaded
+
+        var action: Action? {
+            switch self {
+            case .ready: return .unload
+            case .unloaded, .error: return .load
+            case .loading, .evicting: return nil
+            }
+        }
+    }
+
+    enum Action: String {
+        case load, unload
     }
 
     static func loadState(models: [SushiModel], preferredID: String?) -> LoadState {
@@ -15,7 +27,7 @@ enum ModelsClient {
         return .unloaded
     }
 
-    private static func state(of model: SushiModel) -> LoadState {
+    static func state(of model: SushiModel) -> LoadState {
         if let state = model.state, let known = LoadState(rawValue: state) { return known }
         return model.loaded == true ? .ready : .unloaded
     }
@@ -43,6 +55,47 @@ enum ModelsClient {
         }
 
         var data: [Item]
+    }
+
+    private struct ActionBody: Encodable {
+        var model: String
+    }
+
+    private struct ErrorResponse: Decodable {
+        struct Detail: Decodable {
+            var message: String
+        }
+        var error: Detail
+    }
+
+    private struct ActionError: LocalizedError {
+        var message: String
+        var errorDescription: String? { message }
+    }
+
+    static func perform(
+        _ action: Action,
+        modelID: String,
+        connection: ServeCommandParser.Connection,
+        session: URLSession = .shared
+    ) async throws {
+        guard let url = connection.url(path: "/v1/\(action.rawValue)-model"),
+              let origin = connection.url(path: "") else {
+            throw URLError(.badURL)
+        }
+        var request = URLRequest(url: url, timeoutInterval: 30 * 60)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(origin.absoluteString, forHTTPHeaderField: "Origin")
+        request.httpBody = try JSONEncoder().encode(ActionBody(model: modelID))
+        authorize(&request, connection: connection)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail = try? JSONDecoder().decode(ErrorResponse.self, from: data)
+            throw ActionError(message: detail?.error.message ?? "Sushi returned HTTP \(http.statusCode).")
+        }
     }
 
     /// Fetch models: API when running, else cache, else disk.
@@ -87,9 +140,7 @@ enum ModelsClient {
         }
         var request = URLRequest(url: url, timeoutInterval: 3)
         request.httpMethod = "GET"
-        if let key = connection.apiKey, !key.isEmpty {
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        }
+        authorize(&request, connection: connection)
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -104,6 +155,12 @@ enum ModelsClient {
                 bytesOnDisk: $0.bytes_on_disk,
                 packUpdate: $0.meta?.pack_update
             )
+        }
+    }
+
+    private static func authorize(_ request: inout URLRequest, connection: ServeCommandParser.Connection) {
+        if let key = connection.apiKey, !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
     }
 }

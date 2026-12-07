@@ -36,7 +36,7 @@ enum ServeCommandParser {
 
     static func connection(from tokens: [String]) -> Connection {
         var host = defaultHost
-        var port = defaultPort
+        var port = settingsDefaultPort() ?? defaultPort
         var apiKey: String?
 
         var i = 0
@@ -74,6 +74,50 @@ enum ServeCommandParser {
 
     static func connection(fromCommand command: String) -> Connection {
         connection(from: CommandTokenizer.tokenize(command))
+    }
+
+    /// `server.port` from Sushi's web settings file, used when the command has no `--port`.
+    static func settingsDefaultPort(
+        settingsPath: String = PathExpanding.normalize("~/.sushi/model-settings.json")
+    ) -> Int? {
+        guard let data = FileManager.default.contents(atPath: settingsPath) else { return nil }
+        return settingsPort(json: data)
+    }
+
+    static func settingsPort(json: Data) -> Int? {
+        guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let server = root["server"] as? [String: Any] else { return nil }
+        let port: Int?
+        switch server["port"] {
+        case let value as Int: port = value
+        case let value as String: port = Int(value.trimmingCharacters(in: .whitespaces))
+        default: port = nil
+        }
+        guard let port, (1...65_535).contains(port) else { return nil }
+        return port
+    }
+
+    /// Flags SushiTray still owns; serving options (context, KV, MTP, loop, …) live in Sushi's web settings.
+    private static let essentialValueFlags: Set<String> = [
+        "--model", "--model-dir", "--host", "--port", "--api-key", "--api-key-env", "--log-file",
+    ]
+
+    /// Reduces a legacy serve command to the binary, `serve`, and the flags SushiTray manages,
+    /// so per-model web settings are not overridden by stale command-line options.
+    static func essentialCommand(from command: String) -> String {
+        let tokens = CommandTokenizer.tokenize(command)
+        guard let binary = tokens.first else { return command }
+        var result = [binary, "serve"]
+        var i = 1
+        while i < tokens.count {
+            if essentialValueFlags.contains(tokens[i]), i + 1 < tokens.count {
+                result.append(contentsOf: [tokens[i], tokens[i + 1]])
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        return shellJoin(result)
     }
 
     static func modelPath(from tokens: [String]) -> String? {

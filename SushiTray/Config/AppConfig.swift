@@ -4,22 +4,21 @@ import Combine
 final class AppConfig: ObservableObject {
     static let shared = AppConfig()
 
-    /// Matches sushi docs “48 GB Mac, Sushi-2bpw” plus optional RAM prefix cache.
-    /// `--qwen-gdn 16` is required on 32/48/64 GB recipes (sushi ≥ 1.2.3).
-    static let defaultCommand = """
-    sushi serve --model ~/.sushi/models/Qwen3.8-Flash-Next-Sushi-2bpw \
-      --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 \
-      --max-tokens 32000 --prefix-cache-disk 20GB --prefix-cache-entries 1 \
-      --prefix-cache-mem 1GB --temp 1
-    """
+    /// Serving options (context, KV cache, MTP, loop, …) come from Sushi's web settings,
+    /// so SushiTray only launches the server and picks the model.
+    static let defaultCommand = "sushi serve"
 
     private let defaults = UserDefaults.standard
     private let commandKey = "serveCommand"
     private let autoStartKey = "autoStartServer"
+    private let applyWiredMemoryLimitsKey = "applyWiredMemoryLimits"
     private let preferredTerminalKey = "preferredTerminal"
     private let lastAgentDirectoryKey = "lastAgentWorkingDirectory"
     private let checkForUpdatesKey = "checkForUpdates"
     private let cachedModelsKey = "cachedModels"
+    private let legacyCommandProfilesKey = "serveCommandProfiles"
+    private let webSettingsMigrationKey = "serveCommandUsesWebSettings"
+    private let lastLoadedModelKey = "lastLoadedModel"
 
     @Published var serveCommand: String {
         didSet { defaults.set(serveCommand, forKey: commandKey) }
@@ -30,6 +29,10 @@ final class AppConfig: ObservableObject {
         didSet { defaults.set(autoStartServer, forKey: autoStartKey) }
     }
 
+    @Published var applyWiredMemoryLimits: Bool {
+        didSet { defaults.set(applyWiredMemoryLimits, forKey: applyWiredMemoryLimitsKey) }
+    }
+
     /// When true, check sushi + SushiTray versions on launch. Default: true.
     @Published var checkForUpdates: Bool {
         didSet { defaults.set(checkForUpdates, forKey: checkForUpdatesKey) }
@@ -38,6 +41,14 @@ final class AppConfig: ObservableObject {
     /// Terminal app used for `sushi launch` agents.
     @Published var preferredTerminal: PreferredTerminal {
         didSet { defaults.set(preferredTerminal.rawValue, forKey: preferredTerminalKey) }
+    }
+
+    /// Last model seen ready on the server, offered by the card's Load Last Model button.
+    @Published var lastLoadedModelID: String? {
+        didSet {
+            guard lastLoadedModelID != oldValue else { return }
+            defaults.set(lastLoadedModelID, forKey: lastLoadedModelKey)
+        }
     }
 
     /// Last directory chosen for an agent launch (panel starting point).
@@ -53,15 +64,21 @@ final class AppConfig: ObservableObject {
 
     private init() {
         if let saved = defaults.string(forKey: commandKey), !saved.isEmpty {
-            serveCommand = CommandTokenizer.restoringASCIIHyphens(saved)
+            let restored = CommandTokenizer.restoringASCIIHyphens(saved)
+            serveCommand = defaults.bool(forKey: webSettingsMigrationKey)
+                ? restored
+                : ServeCommandParser.essentialCommand(from: restored)
         } else {
             serveCommand = Self.defaultCommand
         }
+        defaults.set(true, forKey: webSettingsMigrationKey)
+        defaults.removeObject(forKey: legacyCommandProfilesKey)
         if defaults.object(forKey: autoStartKey) == nil {
             autoStartServer = true
         } else {
             autoStartServer = defaults.bool(forKey: autoStartKey)
         }
+        applyWiredMemoryLimits = defaults.bool(forKey: applyWiredMemoryLimitsKey)
         if defaults.object(forKey: checkForUpdatesKey) == nil {
             checkForUpdates = true
         } else {
@@ -75,6 +92,7 @@ final class AppConfig: ObservableObject {
             preferredTerminal = .default
         }
         lastAgentWorkingDirectory = defaults.string(forKey: lastAgentDirectoryKey)
+        lastLoadedModelID = defaults.string(forKey: lastLoadedModelKey)
         defaults.set(serveCommand, forKey: commandKey)
     }
 

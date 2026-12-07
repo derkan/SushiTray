@@ -26,4 +26,12 @@ final class ModelStateTests: XCTestCase {
         XCTAssertEqual(ModelsClient.loadState(models: [ready, failed], preferredID: nil), .ready)
         XCTAssertEqual(ModelsClient.loadState(models: [failed], preferredID: nil), .error)
     }
+
+    func testModelRowActionRespectsLiveStateAndLegacyLoadedFlag() {
+        XCTAssertEqual(ModelsClient.state(of: SushiModel(id: "pack", loaded: true)).action, .unload)
+        XCTAssertEqual(ModelsClient.state(of: SushiModel(id: "pack", loaded: false)).action, .load)
+        XCTAssertEqual(ModelsClient.state(of: SushiModel(id: "pack", state: "error")).action, .load)
+        XCTAssertNil(ModelsClient.state(of: SushiModel(id: "pack", state: "loading")).action)
+        XCTAssertNil(ModelsClient.state(of: SushiModel(id: "pack", loaded: false, state: "evicting")).action)
+    }
 }

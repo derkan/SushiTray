@@ -6,6 +6,7 @@ final class ServerManager: ObservableObject {
     static let shared = ServerManager()
 
     @Published private(set) var isRunning = false
+    @Published private(set) var isStarting = false
     @Published var isUpdatingSushi = false
     /// True while the Sushi 1.5 metrics endpoint answers.
     @Published private(set) var isReady = false
@@ -26,12 +27,16 @@ final class ServerManager: ObservableObject {
     @Published private(set) var metricsError: String?
     @Published private(set) var gpuClockMHz: Double?
     @Published private(set) var serverMemoryMB: Double?
+    @Published private(set) var gpuClockMaxMHz: Double?
+    @Published private(set) var previousPrefillTokensPerSecond: Double?
+    @Published private(set) var requestStats: SushiMetrics.RequestStats?
 
     /// Fired on the main run-loop tick (for menu label refresh).
     var onTick: (() -> Void)?
 
-    let logTailer = LogTailer(maxLines: 100)
+    let logTailer = LogTailer(maxLines: 1000)
     private var process: Process?
+    private var wiredLimitsProcess: Process?
     private var intentionalStop = false
     private var stopCompletions: [() -> Void] = []
     private var metricsTracker = MetricsTracker()
@@ -48,8 +53,11 @@ final class ServerManager: ObservableObject {
         logTailer.start(path: path)
     }
 
-    func start(command: String) {
-        guard process == nil, !isUpdatingSushi else { return }
+    func start(command: String, applyWiredMemoryLimits: Bool = false, completion: (() -> Void)? = nil) {
+        guard process == nil, !isStarting, !isUpdatingSushi else {
+            completion?()
+            return
+        }
         intentionalStop = false
         errorMessage = nil
         chatURL = nil
@@ -61,18 +69,28 @@ final class ServerManager: ObservableObject {
         switch result {
         case .failure(let error):
             errorMessage = error.message
-            return
+            completion?()
         case .success(let launch):
-            launchedModelID = ServeCommandParser.modelPath(from: CommandTokenizer.tokenize(command))
-                .map { ($0 as NSString).lastPathComponent }
-            modelState = nil
-            launchConnection = launch.connection
-            logTailer.reload(path: launch.logPath)
-            launchOwnedProcess(binary: launch.binary, args: launch.args)
+            let launchServer = { [weak self] in
+                guard let self else { return }
+                self.launchedModelID = ServeCommandParser.modelPath(from: CommandTokenizer.tokenize(command))
+                    .map { ($0 as NSString).lastPathComponent }
+                self.modelState = nil
+                self.launchConnection = launch.connection
+                self.logTailer.reload(path: launch.logPath)
+                self.launchOwnedProcess(binary: launch.binary, args: launch.args)
+            }
+            if applyWiredMemoryLimits {
+                applyWiredLimits(launchServer: launchServer, completion: completion)
+            } else {
+                launchServer()
+                completion?()
+            }
         }
     }
 
     func stop(completion: (() -> Void)? = nil) {
+        cancelWiredLimits()
         guard let process else {
             completion?()
             return
@@ -86,6 +104,7 @@ final class ServerManager: ObservableObject {
 
     func stopSynchronously(timeout: TimeInterval = 3.5) {
         intentionalStop = true
+        cancelWiredLimits()
         let proc = process
         process = nil
         markStopped()
@@ -102,11 +121,11 @@ final class ServerManager: ObservableObject {
         }
     }
 
-    func restart(command: String) {
-        guard !isUpdatingSushi else { return }
+    func restart(command: String, applyWiredMemoryLimits: Bool = false) {
+        guard !isUpdatingSushi, !isStarting else { return }
         stop { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                self?.start(command: command)
+                self?.start(command: command, applyWiredMemoryLimits: applyWiredMemoryLimits)
             }
         }
     }
@@ -131,6 +150,53 @@ final class ServerManager: ObservableObject {
     }
 
     // MARK: - Private
+
+    private func cancelWiredLimits() {
+        guard let process = wiredLimitsProcess else { return }
+        wiredLimitsProcess = nil
+        isStarting = false
+        process.gracefulTerminate()
+    }
+
+    private func applyWiredLimits(launchServer: @escaping () -> Void, completion: (() -> Void)?) {
+        let assignments = WiredMemoryLimits.assignments(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        let command = "/usr/sbin/sysctl " + assignments.joined(separator: " ")
+        let process = Process()
+        let errors = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "do shell script \"\(command)\" with administrator privileges"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+        process.terminationHandler = { [weak self] finished in
+            let detail = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                defer { completion?() }
+                guard let self, self.wiredLimitsProcess === finished else { return }
+                self.wiredLimitsProcess = nil
+                self.isStarting = false
+                if finished.terminationStatus == 0 {
+                    if !self.isUpdatingSushi { launchServer() }
+                } else {
+                    self.errorMessage = detail.isEmpty
+                        ? "Could not apply wired memory limits (code \(finished.terminationStatus))."
+                        : "Could not apply wired memory limits. \(detail)"
+                }
+                self.onTick?()
+            }
+        }
+
+        do {
+            try process.run()
+            wiredLimitsProcess = process
+            isStarting = true
+            onTick?()
+        } catch {
+            errorMessage = "Could not apply wired memory limits. \(error.localizedDescription)"
+            completion?()
+        }
+    }
 
     private func launchOwnedProcess(binary: String, args: [String]) {
         let process = Process()
@@ -193,6 +259,9 @@ final class ServerManager: ObservableObject {
         metricsError = nil
         gpuClockMHz = nil
         serverMemoryMB = nil
+        gpuClockMaxMHz = nil
+        previousPrefillTokensPerSecond = nil
+        requestStats = nil
     }
 
     private func tick() {
@@ -231,6 +300,7 @@ final class ServerManager: ObservableObject {
                 self.publishIfChanged(\.gpuClockMHz, nil)
                 self.publishIfChanged(\.serverMemoryMB, nil)
                 self.publishIfChanged(\.serverMemoryFraction, nil)
+                self.publishIfChanged(\.requestStats, nil)
                 self.onTick?()
             }
         }
@@ -250,11 +320,14 @@ final class ServerManager: ObservableObject {
             assign(\.genTokensPerSecond, metricsTracker.lastDecode)
         }
         assign(\.prefillTokensPerSecond, metricsTracker.lastPrefill)
+        assign(\.previousPrefillTokensPerSecond, metricsTracker.previousPrefill)
         // A successful poll without a decode delta is zero throughput, not an outage.
         recordDecode(live ?? 0, at: started)
         assign(\.gpuUtilization, sample.gauges["gpu_utilization_pct"].map { min(1, max(0, $0 / 100)) }, tolerance: 0.005)
         assign(\.gpuClockMHz, sample.gauges["gpu_clock_mhz"].flatMap { $0 > 0 ? $0 : nil })
         assign(\.serverMemoryMB, sample.memoryMB)
+        publishIfChanged(\.gpuClockMaxMHz, sample.gpuClockMaxMHz)
+        publishIfChanged(\.requestStats, sample.requestStats)
         publishIfChanged(\.serverMemoryFraction, sample.memoryFraction(totalBytes: ProcessInfo.processInfo.physicalMemory))
         publishIfChanged(\.metricsError, nil)
         publishIfChanged(\.isReady, true)

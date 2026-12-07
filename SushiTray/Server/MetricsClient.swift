@@ -37,7 +37,28 @@ struct SushiMetrics: Decodable {
         }
     }
 
+    struct Histogram: Decodable {
+        var count: Double
+        var sum: Double
+
+        var mean: Double? { count > 0 && sum.isFinite ? sum / count : nil }
+    }
+
+    /// Request counters and queue gauges shown on the status card.
+    struct RequestStats: Equatable {
+        var running: Int
+        var waiting: Int
+        var succeeded: Int
+        /// Failed plus rejected requests; cancelled ones are the client's choice.
+        var failed: Int
+        /// Share of prompt tokens restored from the prefix cache instead of prefilled.
+        var cacheHitFraction: Double?
+        var averageTTFTSeconds: Double?
+    }
+
     var gauges: [String: Double]
+    var counters: [String: Double]?
+    var histograms: [String: Histogram]?
     var sessions: [Session]?
     var requests: [Request]?
 
@@ -76,6 +97,29 @@ struct SushiMetrics: Decodable {
         return value
     }
 
+    var gpuClockMaxMHz: Double? {
+        guard let value = gauges["gpu_clock_max_mhz"], value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    var requestStats: RequestStats {
+        func count(_ value: Double?) -> Int { Int(max(0, value ?? 0)) }
+        let counters = counters ?? [:]
+        var cacheHit: Double?
+        if let prompt = counters["prompt_tokens_total"], prompt > 0,
+           let cached = counters["prefix_cache_tokens_total"] {
+            cacheHit = min(1, max(0, cached / prompt))
+        }
+        return RequestStats(
+            running: count(gauges["requests_running"]),
+            waiting: count(gauges["requests_waiting"]),
+            succeeded: count(counters["requests_success_total"]),
+            failed: count(counters["requests_failed_total"]) + count(counters["requests_rejected_total"]),
+            cacheHitFraction: cacheHit,
+            averageTTFTSeconds: histograms?["time_to_first_token_seconds"]?.mean
+        )
+    }
+
     func memoryFraction(totalBytes: UInt64) -> Double? {
         guard let memoryMB, totalBytes > 0 else { return nil }
         return min(1, memoryMB * 1_048_576 / Double(totalBytes))
@@ -101,14 +145,20 @@ struct MetricsTracker {
     private(set) var sinceMilliseconds: Int64 = 0
     private(set) var lastDecode: Double?
     private(set) var lastPrefill: Double?
+    /// The completed prefill before `lastPrefill`, for the card's trend arrow.
+    private(set) var previousPrefill: Double?
+    private var lastPrefillTime: Int64 = .min
 
     mutating func observe(_ sample: SushiMetrics, at time: TimeInterval) -> Double? {
         let requests = sample.requests ?? []
         if let speed = requests.filter({ $0.decodeSpeed != nil }).max(by: { $0.tMs < $1.tMs })?.decodeSpeed {
             lastDecode = speed
         }
-        if let speed = requests.filter({ $0.prefillSpeed != nil }).max(by: { $0.tMs < $1.tMs })?.prefillSpeed {
-            lastPrefill = speed
+        let prefills = requests.filter { $0.prefillSpeed != nil }.sorted { $0.tMs < $1.tMs }
+        for request in prefills where request.tMs > lastPrefillTime {
+            previousPrefill = lastPrefill
+            lastPrefill = request.prefillSpeed
+            lastPrefillTime = request.tMs
         }
         sinceMilliseconds = max(sinceMilliseconds, Int64(time * 1000), requests.map(\.tMs).max() ?? 0)
         var current: [UInt64: UInt64] = [:]
