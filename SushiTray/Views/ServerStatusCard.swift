@@ -59,6 +59,9 @@ struct ServerStatusCard: View {
         var modelBadges: [String: [String]] = [:]
         /// Set when the server is up with nothing loaded and the last used model is available.
         var lastModelToLoad: String?
+        /// Pack download jobs by repo.
+        var packDownloads: [String: ModelsClient.PackDownload] = [:]
+        var packUpdateError: String?
     }
 
     let snapshot: Snapshot
@@ -67,6 +70,7 @@ struct ServerStatusCard: View {
     var onStartServer: () -> Void = {}
     var onStopServer: () -> Void = {}
     var onLoadLastModel: () -> Void = {}
+    var onPackUpdate: (String) -> Void = { _ in }
 
     private var status: String {
         if snapshot.modelState == .error { return "Load error" }
@@ -123,7 +127,7 @@ struct ServerStatusCard: View {
                 )
                 .font(.system(size: 11))
 
-                if let error = snapshot.modelActionError {
+                if let error = snapshot.modelActionError ?? snapshot.packUpdateError {
                     Text(error)
                         .font(.system(size: 10))
                         .foregroundStyle(.red)
@@ -268,7 +272,10 @@ struct ServerStatusCard: View {
                     color: state == .ready ? .green : .primary
                 )
                 .font(.system(size: 12, weight: .semibold))
-                badgeLine(snapshot.modelBadges[model.id] ?? [])
+                HStack(spacing: 4) {
+                    packUpdateBadge(model)
+                    badgeLine(snapshot.modelBadges[model.id] ?? [])
+                }
             }
             Group {
                 if let action = snapshot.modelAction, action.id == model.id {
@@ -291,6 +298,29 @@ struct ServerStatusCard: View {
             .frame(width: 65, alignment: .trailing)
         }
         .frame(height: Self.modelRowHeight)
+    }
+
+    @ViewBuilder
+    private func packUpdateBadge(_ model: SushiModel) -> some View {
+        if let update = model.packUpdate, !update.latest.isEmpty {
+            let job = update.repo.flatMap { snapshot.packDownloads[$0] }
+            let busy = job?.isActive == true
+            let title = busy ? "↓ " + (job?.fraction.map { "\(Int($0 * 100))%" } ?? "…") : "Update \(update.latest)"
+            Button {
+                if let repo = update.repo { onPackUpdate(repo) }
+            } label: {
+                Text(title)
+                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 3))
+            }
+            .buttonStyle(.plain)
+            .disabled(busy || update.repo == nil || !snapshot.canChangeModels)
+            .help(busy ? "Downloading \(update.latest)" : "Version \(update.latest) is available; you have \(update.current). Click to download it; a loaded model is unloaded first and reloaded afterwards.")
+            .accessibilityLabel(busy ? "Updating \(model.displayName)" : "Update \(model.displayName) to \(update.latest)")
+        }
     }
 
     private func badgeLine(_ badges: [String]) -> some View {

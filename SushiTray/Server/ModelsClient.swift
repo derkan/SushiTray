@@ -158,6 +158,54 @@ enum ModelsClient {
         }
     }
 
+    /// A pack download from `/v1/downloads` (the web Models ▸ Available queue).
+    struct PackDownload: Decodable, Equatable {
+        var repo: String
+        var phase: String
+        var done_bytes: UInt64?
+        var total_bytes: UInt64?
+
+        var isActive: Bool { !["done", "failed", "cancelled"].contains(phase) }
+        var fraction: Double? {
+            guard let total = total_bytes, total > 0 else { return nil }
+            return min(1, Double(done_bytes ?? 0) / Double(total))
+        }
+    }
+
+    private struct DownloadsResponse: Decodable { var jobs: [PackDownload] }
+    private struct DownloadBody: Encodable { var repo: String }
+
+    /// Download jobs; `background=1` reuses the server's catalog instead of asking Hugging Face.
+    static func fetchDownloads(connection: ServeCommandParser.Connection, session: URLSession = .shared) async throws -> [PackDownload] {
+        guard let url = connection.url(path: "/v1/downloads")
+            .flatMap({ URL(string: $0.absoluteString + "?background=1") }) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        authorize(&request, connection: connection)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(DownloadsResponse.self, from: data).jobs
+    }
+
+    /// Start (or resume) a pack download; for an installed pack this is the web "Update".
+    static func startDownload(repo: String, connection: ServeCommandParser.Connection, session: URLSession = .shared) async throws {
+        guard let url = connection.url(path: "/v1/downloads"),
+              let origin = connection.url(path: "") else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(origin.absoluteString, forHTTPHeaderField: "Origin")
+        request.httpBody = try JSONEncoder().encode(DownloadBody(repo: repo))
+        authorize(&request, connection: connection)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail = try? JSONDecoder().decode(ErrorResponse.self, from: data)
+            throw ActionError(message: detail?.error.message ?? "Sushi returned HTTP \(http.statusCode).")
+        }
+    }
+
     private static func authorize(_ request: inout URLRequest, connection: ServeCommandParser.Connection) {
         if let key = connection.apiKey, !key.isEmpty {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")

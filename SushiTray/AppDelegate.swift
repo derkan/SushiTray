@@ -1,5 +1,6 @@
 import Cocoa
 import SwiftUI
+import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
@@ -33,6 +34,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isStatusMenuOpen = false
     private var visibleModelRows = 1
     private var isPresentingUpdateReport = false
+    /// Pack download jobs by repo, from `/v1/downloads`.
+    private var packDownloads: [String: ModelsClient.PackDownload] = [:]
+    private var packDownloadsTask: Task<Void, Never>?
+    private var packUpdateError: String?
+    /// Models unloaded for an update (Sushi refuses to update a loaded pack), by repo; reloaded when it lands.
+    private var reloadAfterPackUpdate: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -276,6 +283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let command = sender.representedObject as? String else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
+    }
+
+    @objc private func startPackUpdateMenu(_ sender: NSMenuItem) {
+        guard let repo = sender.representedObject as? String else { return }
+        startPackUpdate(repo: repo)
     }
 
     @objc private func launchAgent(_ sender: NSMenuItem) {
@@ -651,13 +663,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         snapshot.stats = serverManager.requestStats
         snapshot.modelBadges = modelBadges
         snapshot.lastModelToLoad = lastModelToLoad
+        snapshot.packDownloads = packDownloads
+        snapshot.packUpdateError = packUpdateError
         statusCardHosting?.rootView = ServerStatusCard(
             snapshot: snapshot,
             visibleModelRows: visibleModelRows,
             onModelAction: { [weak self] id, action in self?.changeModel(id, action: action) },
             onStartServer: { [weak self] in self?.startServer() },
             onStopServer: { [weak self] in self?.stopServer() },
-            onLoadLastModel: { [weak self] in self?.loadLastModel() }
+            onLoadLastModel: { [weak self] in self?.loadLastModel() },
+            onPackUpdate: { [weak self] repo in self?.startPackUpdate(repo: repo) }
         )
     }
 
@@ -724,16 +739,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item.state = .on
             }
             modelsMenu.addItem(item)
-            if let update = model.packUpdate, !update.latest.isEmpty, !update.command.isEmpty {
-                let copy = NSMenuItem(
-                    title: "Pack \(update.latest) available — copy update command",
-                    action: #selector(copyPackUpdate(_:)), keyEquivalent: ""
-                )
-                copy.target = self
-                copy.representedObject = update.command
-                copy.toolTip = "Installed: \(update.current). \(update.command)"
-                copy.indentationLevel = 1
-                modelsMenu.addItem(copy)
+            if let update = model.packUpdate, !update.latest.isEmpty {
+                let item: NSMenuItem
+                if let repo = update.repo, let job = packDownloads[repo], job.isActive {
+                    let pct = job.fraction.map { " \(Int($0 * 100))%" } ?? "…"
+                    item = NSMenuItem(title: "Updating to \(update.latest)\(pct)", action: nil, keyEquivalent: "")
+                    item.isEnabled = false
+                } else if let repo = update.repo, canChangeModels {
+                    item = NSMenuItem(
+                        title: "Update to \(update.latest) (you have \(update.current))",
+                        action: #selector(startPackUpdateMenu(_:)), keyEquivalent: ""
+                    )
+                    item.target = self
+                    item.representedObject = repo
+                } else if !update.command.isEmpty {
+                    item = NSMenuItem(
+                        title: "Pack \(update.latest) available — copy update command",
+                        action: #selector(copyPackUpdate(_:)), keyEquivalent: ""
+                    )
+                    item.target = self
+                    item.representedObject = update.command
+                } else {
+                    continue
+                }
+                item.toolTip = "Installed: \(update.current). \(update.command)"
+                item.indentationLevel = 1
+                modelsMenu.addItem(item)
             }
         }
     }
@@ -823,12 +854,124 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.serverManager.updateModelState(models: result.models)
                 if result.models != cached { self.config.saveCachedModels(result.models) }
+                self.notifyPackUpdates(result.models)
+                self.refreshPackDownloads(connection: connection)
             }
             if changed { self.rebuildModelsMenu() }
             self.updateStatusCard()
         }
         modelsRefreshTask = task
         return task
+    }
+
+    // MARK: - Model pack updates
+
+    /// Start the web Models ▸ Available "Update" for an installed pack via `POST /v1/downloads`.
+    /// Sushi refuses to update a loaded pack, so a loaded model is unloaded first and reloaded once the update lands.
+    private func startPackUpdate(repo: String) {
+        guard canChangeModels, let connection = serverManager.connection,
+              packDownloads[repo]?.isActive != true else { return }
+        let model = displayedModels.first { $0.packUpdate?.repo == repo }
+        let loaded = model.map { ModelsClient.state(of: $0) != .unloaded } ?? false
+        packUpdateError = nil
+        packDownloads[repo] = ModelsClient.PackDownload(repo: repo, phase: "queued")
+        rebuildModelsMenu()
+        updateStatusCard()
+        Task { @MainActor [weak self] in
+            do {
+                if loaded, let id = model?.id {
+                    try await ModelsClient.perform(.unload, modelID: id, connection: connection)
+                    self?.reloadAfterPackUpdate[repo] = id
+                    self?.nextModelsRefresh = .distantPast
+                }
+                try await ModelsClient.startDownload(repo: repo, connection: connection)
+            } catch {
+                self?.packDownloads[repo] = nil
+                self?.packUpdateError = "Update failed. \(error.localizedDescription)"
+                self?.reloadPackUpdatedModel(repo: repo, connection: connection)
+            }
+            self?.refreshPackDownloads(connection: connection)
+        }
+    }
+
+    private func reloadPackUpdatedModel(repo: String, connection: ServeCommandParser.Connection) {
+        guard let id = reloadAfterPackUpdate.removeValue(forKey: repo) else { return }
+        Task { @MainActor [weak self] in
+            try? await ModelsClient.perform(.load, modelID: id, connection: connection)
+            self?.nextModelsRefresh = .distantPast
+        }
+    }
+
+    /// Poll the download queue while a listed model has an update or a download runs.
+    private func refreshPackDownloads(connection: ServeCommandParser.Connection) {
+        let wanted = displayedModels.contains { $0.packUpdate?.repo != nil }
+            || packDownloads.values.contains(where: \.isActive)
+        guard wanted, packDownloadsTask == nil else {
+            if !wanted, !packDownloads.isEmpty { packDownloads = [:] }
+            return
+        }
+        packDownloadsTask = Task { @MainActor [weak self] in
+            let jobs = try? await ModelsClient.fetchDownloads(connection: connection)
+            guard let self else { return }
+            self.packDownloadsTask = nil
+            guard let jobs else { return }
+            var latest: [String: ModelsClient.PackDownload] = [:]
+            for job in jobs { latest[job.repo] = job }
+            let finished = latest.values.filter { job in
+                !job.isActive && self.packDownloads[job.repo]?.isActive == true
+            }
+            if latest != self.packDownloads {
+                self.packDownloads = latest
+                for job in finished {
+                    let reloads = self.reloadAfterPackUpdate[job.repo] != nil
+                    if job.phase == "failed" { self.packUpdateError = "Update of \(job.repo) failed; see Server Log." }
+                    else if job.phase == "done" {
+                        self.postNotification(title: "Model updated", body: reloads
+                            ? "\(job.repo) is up to date; reloading it."
+                            : "\(job.repo) is up to date. Load it to use the new version.")
+                    }
+                    self.reloadPackUpdatedModel(repo: job.repo, connection: connection)
+                }
+                if !finished.isEmpty { self.nextModelsRefresh = .distantPast }
+                self.rebuildModelsMenu()
+                self.updateStatusCard()
+            }
+            if latest.values.contains(where: \.isActive) {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self.refreshPackDownloads(connection: connection)
+            }
+        }
+    }
+
+    /// One system notification per pack revision.
+    private func notifyPackUpdates(_ models: [SushiModel]) {
+        let key = "notifiedPackUpdates"
+        var seen = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        var fresh: [SushiModel] = []
+        for model in models {
+            guard let update = model.packUpdate, !update.latest.isEmpty else { continue }
+            if seen.insert("\(update.repo ?? model.id)@\(update.latest)").inserted { fresh.append(model) }
+        }
+        guard !fresh.isEmpty else { return }
+        UserDefaults.standard.set(Array(seen).sorted(), forKey: key)
+        for model in fresh {
+            guard let update = model.packUpdate else { continue }
+            postNotification(
+                title: "Model update available",
+                body: "\(model.displayName) \(update.latest) is available (you have \(update.current)). Update it from SushiTray ▸ Models."
+            )
+        }
+    }
+
+    private func postNotification(title: String, body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
     }
 
     private static func badges(for models: [SushiModel]) -> [String: [String]] {

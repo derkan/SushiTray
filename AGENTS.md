@@ -28,7 +28,7 @@ macOS menu bar app that runs and controls a local `sushi serve` process.
 ## Menu
 
 1. Live status card — models with web-settings badges (`MTP · KV8 · 256k · Loop T2` from `~/.sushi/model-settings.json`), click-to-copy `/v1` API URL, decode (trend vs 5-min average) / last prefill (trend vs previous) / GPU MHz, gradient 5-minute decode graph with peak, request strip (succeeded/failed+rejected, active/waiting, prefix-cache token hit %, average TTFT), GPU clock (`gpu_clock_mhz / gpu_clock_max_mhz`) / RAM / CONTEXT bars, then Start Server / Stop Server in one row. While running with nothing loaded, Start becomes Load Last Model (`lastLoadedModel` default)
-2. Models ▸ — API → cache → `--model`/`--model-dir` disk
+2. Models ▸ — API → cache → `--model`/`--model-dir` disk. A model's `meta.pack_update` shows an `Update x.y` card badge and Models ▸ item that call `POST /v1/downloads {repo}` (the web Update; Sushi returns 409 for a loaded pack, so unload first and reload when the job is done); progress polls `GET /v1/downloads?background=1`; one system notification per new revision and on completion
 3. Dashboard / Chat browser links
 4. Server Log (`⌘L`) — separate live log window
 5. Settings… (`⌘,`) — app preferences only; a Server Settings button opens the web `/settings` page (no command editor, profiles, or docs link)

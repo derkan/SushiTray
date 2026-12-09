@@ -134,6 +134,7 @@ struct SushiModel: Codable, Identifiable, Equatable, Hashable {
         var current: String
         var latest: String
         var command: String
+        var repo: String?
     }
 
     var displayName: String { id }
