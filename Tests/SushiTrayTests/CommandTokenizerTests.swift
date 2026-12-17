@@ -70,11 +70,21 @@ final class CommandTokenizerTests: XCTestCase {
 
     func testCommentOnlyCommandIsEmpty() {
         XCTAssertTrue(CommandTokenizer.tokenize("# just a note\n  # another").isEmpty)
-        let result = ServeCommandParser.buildLaunchArguments(command: "# nothing here", parentPID: 1)
+        let result = ServeCommandParser.buildLaunchArguments(command: "# nothing here")
         guard case .failure(let error) = result else {
             return XCTFail("expected failure for a comment-only command")
         }
         XCTAssertEqual(error.message, "Empty serve command.")
+    }
+
+    func testLaunchArgumentsOmitParentPID() {
+        // Sushi 1.10+ exits with "unrecognized argument '--parent-pid'".
+        guard case .success(let spec) = ServeCommandParser.buildLaunchArguments(
+            command: "/bin/echo serve --log-file /tmp/sushi-test.log"
+        ) else {
+            return XCTFail("expected a launch spec")
+        }
+        XCTAssertFalse(spec.args.contains("--parent-pid"))
     }
 
     func testCommentedOutFlagsDoNotAffectParsing() {
