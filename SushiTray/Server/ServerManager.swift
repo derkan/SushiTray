@@ -62,10 +62,7 @@ final class ServerManager: ObservableObject {
         errorMessage = nil
         chatURL = nil
 
-        let result = ServeCommandParser.buildLaunchArguments(
-            command: command,
-            parentPID: getpid()
-        )
+        let result = ServeCommandParser.buildLaunchArguments(command: command)
         switch result {
         case .failure(let error):
             errorMessage = error.message

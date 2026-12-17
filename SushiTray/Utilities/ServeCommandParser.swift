@@ -158,11 +158,9 @@ enum ServeCommandParser {
         tokens.contains(flag)
     }
 
-    /// Builds argv for Process: binary path + args with injected --log-file / --parent-pid.
-    static func buildLaunchArguments(
-        command: String,
-        parentPID: Int32
-    ) -> Result<LaunchSpec, LaunchError> {
+    /// Builds argv for Process: binary path + args with an injected --log-file.
+    /// Sushi 1.10+ rejects `--parent-pid`, so it is not injected.
+    static func buildLaunchArguments(command: String) -> Result<LaunchSpec, LaunchError> {
         let tokens = CommandTokenizer.tokenize(command)
         guard let first = tokens.first else {
             return .failure(LaunchError(message: "Empty serve command."))
@@ -182,10 +180,6 @@ enum ServeCommandParser {
             args.append(contentsOf: ["--log-file", log])
         } else if let idx = args.firstIndex(of: "--log-file"), idx + 1 < args.count, args[idx + 1] != "off" {
             ensureParentDirectory(args[idx + 1])
-        }
-
-        if !hasFlag("--parent-pid", in: args) {
-            args.append(contentsOf: ["--parent-pid", "\(parentPID)"])
         }
 
         let logPath = logFilePath(from: [first] + args)

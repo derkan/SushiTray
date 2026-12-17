@@ -40,7 +40,7 @@ macOS menu bar app that runs and controls a local `sushi serve` process.
 ## Server lifecycle
 
 - The serve command is internal (default `sushi serve`); legacy saved commands are reduced once to `--model`, `--model-dir`, `--host`, `--port`, `--api-key`, `--api-key-env`, `--log-file`. Without `--port`, use `server.port` from `~/.sushi/model-settings.json`, else 12345.
-- Tokenize serve command (shell-style `#` comments are dropped, like bash); resolve binary; inject `--log-file` (default `~/.sushi/logs/sushi.log`) and `--parent-pid` if missing.
+- Tokenize serve command (shell-style `#` comments are dropped, like bash); resolve binary; inject `--log-file` (default `~/.sushi/logs/sushi.log`) if missing. Never pass `--parent-pid` (Sushi 1.10+ rejects it).
 - Spawn via `Process` argv (not shell).
 - Stop: SIGTERM then SIGKILL after ~3s.
 - Requires Sushi 1.5.0+: poll authenticated `/metrics.json?since=…` for readiness, live decode deltas, cached-token-adjusted prefill, GPU clock and server memory.
